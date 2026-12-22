@@ -44,7 +44,7 @@
 | **📊 Dashboard** — Streak tracking, achievement badges, topic accuracy charts, and personalised recommendations | **📖 Learn** — Structured courses with progress bars, markdown lessons, and auto-saving notes |
 | ![Code Editor](https://res.cloudinary.com/dwco7vfgp/image/upload/v1784471530/5_prrnbk.png) | ![AI Tutor](https://res.cloudinary.com/dwco7vfgp/image/upload/v1784471531/7_xdtsrz.png) |
 | **⚡ Code Editor** — Monaco-powered split-pane editor with sandbox execution and test results | **🧠 AI Tutor** — Context-aware Socratic sidebar that knows your code, your progress, and your weak spots |
-| ![Mock Interview](https://res.cloudinary.com/dwco7vfgp/image/upload/v1784471530/4_eagt3u.png) | ![MCQ Quiz](https://res.cloudinary.com/dwco7vfgp/image/upload/v1784471530/6_qfza2i.png) |
+| ![Mock Interview](docs/images/mock-interview.png) | ![MCQ Quiz](https://res.cloudinary.com/dwco7vfgp/image/upload/v1784471530/6_qfza2i.png) |
 | **🎯 Mock Interview** — Streaming AI interviewer with voice input and structured debrief | **📝 MCQ Tests** — Topic-based quiz banks with explanations and spaced-repetition scheduling |
 
 </div>
