@@ -4,20 +4,26 @@ Mock interview route — text + audio input, debrief generation.
 
 import asyncio
 import base64
+import binascii
 import json
 from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 from google import genai
 from google.genai import types
-from fastapi import APIRouter, Body
+from fastapi import APIRouter, Body, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from app.config import settings
+from app.services.ai_errors import ai_error_code, ai_error_status
 
 router    = APIRouter()
 _executor = ThreadPoolExecutor(max_workers=2)
-_client   = genai.Client(api_key=settings.google_api_key)
+_client   = genai.Client(
+    api_key=settings.google_api_key,
+    http_options=types.HttpOptions(timeout=30000, retry_options=types.HttpRetryOptions(attempts=1)),
+)
 
 _HISTORY_FILE = settings.data_dir / "interview_history.json"
 
@@ -32,7 +38,13 @@ def _load_history() -> list[dict]:
 
 
 def _save_history(history: list[dict]) -> None:
-    _HISTORY_FILE.write_text(json.dumps(history, indent=2), encoding="utf-8")
+    _HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temporary = _HISTORY_FILE.with_suffix(".tmp")
+    try:
+        temporary.write_text(json.dumps(history, indent=2), encoding="utf-8")
+        temporary.replace(_HISTORY_FILE)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 PERSONAS: dict[str, str] = {
@@ -63,6 +75,7 @@ PERSONAS: dict[str, str] = {
 }
 
 _history: list[dict] = _load_history()
+_history_lock = asyncio.Lock()
 
 
 def _to_sdk_contents(history: list[dict]) -> list[types.Content]:
@@ -80,59 +93,92 @@ class InterviewMessage(BaseModel):
     interview_type: str       = "technical"
     topics:         list[str] = []
     difficulty:     str       = "medium"
+    request_id:     str | None = None
 
 
 # ── Routes ─────────────────────────────────────────────────────────────────
 
 @router.post("/message")
 async def interview_message(req: InterviewMessage):
-    global _history
-
     system = PERSONAS.get(req.interview_type, PERSONAS["technical"])
     if req.topics:
         system += f" Focus on these topics: {', '.join(req.topics)}."
     system += f" Difficulty: {req.difficulty}."
 
-    _history.append({"role": "user", "parts": [req.message]})
-    history_snapshot = list(_history)
-
-    loop:  asyncio.AbstractEventLoop = asyncio.get_running_loop()
-    queue: asyncio.Queue[str | None] = asyncio.Queue()
-    full_response: list[str]         = []
-
-    def _run_sync() -> None:
-        try:
-            contents = _to_sdk_contents(history_snapshot)
-            response = _client.models.generate_content_stream(
-                model="gemini-2.0-flash",
-                contents=contents,
-                config=types.GenerateContentConfig(system_instruction=system),
-            )
-            for chunk in response:
-                if chunk.text:
-                    full_response.append(chunk.text)
-                    loop.call_soon_threadsafe(queue.put_nowait, chunk.text)
-        except Exception as exc:
-            msg = str(exc)
-            if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
-                loop.call_soon_threadsafe(queue.put_nowait, "\x00RATE_LIMIT")
-            else:
-                loop.call_soon_threadsafe(queue.put_nowait, f"\x00ERROR:{msg[:200]}")
-        finally:
-            loop.call_soon_threadsafe(queue.put_nowait, None)
-
-    loop.run_in_executor(_executor, _run_sync)
-
     async def event_stream():
-        while True:
-            token = await queue.get()
-            if token is None:
-                if full_response:
-                    _history.append({"role": "model", "parts": ["".join(full_response)]})
-                    _save_history(_history)
+        async with _history_lock:
+            # A retry after a lost final response can replay the completed turn.
+            if req.request_id:
+                for candidate, reply in zip(_history, _history[1:]):
+                    if candidate.get("request_id") != req.request_id or candidate["role"] != "user":
+                        continue
+                    if reply.get("request_id") == req.request_id and reply["role"] == "model":
+                        if candidate["parts"] != [req.message]:
+                            yield f"data: {json.dumps({'error': 'REQUEST_CONFLICT'})}\n\n"
+                        else:
+                            yield f"data: {json.dumps({'token': ''.join(reply['parts'])})}\n\n"
+                            yield "data: [DONE]\n\n"
+                        return
+
+            candidate = {"role": "user", "parts": [req.message]}
+            if req.request_id:
+                candidate["request_id"] = req.request_id
+            history_snapshot = [*_history, candidate]
+            loop = asyncio.get_running_loop()
+            queue: asyncio.Queue[dict | None] = asyncio.Queue()
+            stopped = Event()
+            full_response: list[str] = []
+
+            def _run_sync() -> None:
+                try:
+                    response = _client.models.generate_content_stream(
+                        model=settings.gemini_model,
+                        contents=_to_sdk_contents(history_snapshot),
+                        config=types.GenerateContentConfig(system_instruction=system),
+                    )
+                    for chunk in response:
+                        if stopped.is_set():
+                            break
+                        if chunk.text:
+                            loop.call_soon_threadsafe(queue.put_nowait, {"token": chunk.text})
+                except Exception as exc:
+                    if not stopped.is_set():
+                        loop.call_soon_threadsafe(queue.put_nowait, {"error": ai_error_code(exc)})
+                finally:
+                    if not stopped.is_set():
+                        loop.call_soon_threadsafe(queue.put_nowait, None)
+
+            loop.run_in_executor(_executor, _run_sync)
+
+            try:
+                while True:
+                    event = await queue.get()
+                    if event is None:
+                        break
+                    yield f"data: {json.dumps(event)}\n\n"
+                    if "error" in event:
+                        return
+                    full_response.append(event["token"])
+
+                answer = "".join(full_response)
+                if not answer.strip():
+                    yield f"data: {json.dumps({'error': 'NO_RESPONSE'})}\n\n"
+                    return
+
+                reply = {"role": "model", "parts": [answer]}
+                if req.request_id:
+                    reply["request_id"] = req.request_id
+                completed = [*history_snapshot, reply]
+                try:
+                    _save_history(completed)
+                except OSError as exc:
+                    yield f"data: {json.dumps({'error': ai_error_code(exc)})}\n\n"
+                    return
+
+                _history[:] = completed
                 yield "data: [DONE]\n\n"
-                break
-            yield f"data: {json.dumps({'token': token})}\n\n"
+            finally:
+                stopped.set()
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")
 
@@ -143,44 +189,43 @@ async def transcribe_audio(
     mime_type: str  = Body("audio/webm", embed=True),
 ):
     """Transcribe a base64-encoded audio blob using Gemini."""
-    loop:  asyncio.AbstractEventLoop = asyncio.get_running_loop()
-    queue: asyncio.Queue[str | None] = asyncio.Queue()
+    try:
+        audio_bytes = base64.b64decode(audio_b64, validate=True)
+    except (ValueError, binascii.Error):
+        raise HTTPException(400, detail={"code": "INVALID_AUDIO"}) from None
+    if not audio_bytes:
+        raise HTTPException(400, detail={"code": "INVALID_AUDIO"})
 
-    def _run_sync() -> None:
-        try:
-            audio_bytes = base64.b64decode(audio_b64)
-            response = _client.models.generate_content(
-                model="gemini-2.0-flash",
-                contents=[
-                    types.Part(
-                        inline_data=types.Blob(mime_type=mime_type, data=audio_bytes)
-                    ),
-                    types.Part(
-                        text="Transcribe the speech in this audio accurately. "
-                             "Return only the spoken words, nothing else."
-                    ),
-                ],
-            )
-            loop.call_soon_threadsafe(queue.put_nowait, response.text.strip())
-        except Exception as exc:
-            loop.call_soon_threadsafe(queue.put_nowait, f"[Transcription error: {exc}]")
-        finally:
-            loop.call_soon_threadsafe(queue.put_nowait, None)
+    def _run_sync() -> str:
+        response = _client.models.generate_content(
+            model=settings.gemini_model,
+            contents=[
+                types.Part(inline_data=types.Blob(mime_type=mime_type, data=audio_bytes)),
+                types.Part(text="Transcribe the speech in this audio accurately. Return only the spoken words."),
+            ],
+        )
+        return (response.text or "").strip()
 
-    loop.run_in_executor(_executor, _run_sync)
-    text = await queue.get()
-    await queue.get()  # drain sentinel
-    return {"text": text or ""}
+    try:
+        text = await asyncio.get_running_loop().run_in_executor(_executor, _run_sync)
+    except Exception as exc:
+        code = ai_error_code(exc)
+        raise HTTPException(ai_error_status(code), detail={"code": code}) from None
+    if not text:
+        raise HTTPException(422, detail={"code": "NO_SPEECH"})
+    return {"text": text}
 
 
 @router.post("/debrief")
 async def get_debrief():
     """Generate a structured debrief of the current interview session."""
-    if not _history:
+    async with _history_lock:
+        history = list(_history)
+    if not history:
         return {"debrief": "No interview history to debrief yet."}
 
     transcript_lines = []
-    for turn in _history:
+    for turn in history:
         role = "Candidate" if turn["role"] == "user" else "Interviewer"
         text = " ".join(turn["parts"])
         transcript_lines.append(f"{role}: {text}")
@@ -199,32 +244,23 @@ async def get_debrief():
         "Be specific and constructive. Reference actual moments from the transcript."
     )
 
-    loop:  asyncio.AbstractEventLoop = asyncio.get_running_loop()
-    queue: asyncio.Queue[str | None] = asyncio.Queue()
+    def _run_sync() -> str:
+        response = _client.models.generate_content(model=settings.gemini_model, contents=prompt)
+        return response.text or ""
 
-    def _run_sync() -> None:
-        try:
-            response = _client.models.generate_content(
-                model="gemini-2.0-flash",
-                contents=prompt,
-            )
-            loop.call_soon_threadsafe(queue.put_nowait, response.text)
-        except Exception as exc:
-            loop.call_soon_threadsafe(
-                queue.put_nowait, f"[Debrief error: {exc}]"
-            )
-        finally:
-            loop.call_soon_threadsafe(queue.put_nowait, None)
-
-    loop.run_in_executor(_executor, _run_sync)
-    text = await queue.get()
-    await queue.get()
-    return {"debrief": text or ""}
+    try:
+        text = await asyncio.get_running_loop().run_in_executor(_executor, _run_sync)
+    except Exception as exc:
+        code = ai_error_code(exc)
+        raise HTTPException(ai_error_status(code), detail={"code": code}) from None
+    if not text.strip():
+        raise HTTPException(503, detail={"code": "NO_RESPONSE"})
+    return {"debrief": text}
 
 
 @router.post("/reset")
-def reset_interview():
-    global _history
-    _history = []
-    _save_history(_history)
+async def reset_interview():
+    async with _history_lock:
+        _save_history([])
+        _history.clear()
     return {"ok": True}

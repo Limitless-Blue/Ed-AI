@@ -46,9 +46,9 @@ export default function TutorSidebar({ onClose }: Props) {
         });
       },
       (err) => {
-        const msg = err === "rate_limit"
-          ? "API quota reached — try again in a moment."
-          : `Error: ${err}`;
+        const msg = err === "RATE_LIMIT"
+          ? "The AI tutor is busy right now. Wait a moment and try again."
+          : "The AI tutor couldn't connect. Please try again.";
         setMessages((m) => {
           const updated = [...m];
           updated[updated.length - 1] = { role: "error", content: msg };

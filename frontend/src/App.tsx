@@ -81,6 +81,7 @@ export default function App() {
   }, [navigate]);
 
   const location = useLocation();
+  const interviewWorkspace = location.pathname === "/interview";
 
   return (
     <div className="flex h-screen overflow-hidden">
@@ -147,7 +148,7 @@ export default function App() {
         <div className="my-3 border-t border-dashed border-violet-900/60" />
 
         {/* AI Tutor toggle */}
-        <button
+        {!interviewWorkspace && <button
           onClick={() => { setTutorOpen((o) => !o); setNavOpen(false); playSound("click"); }}
           className={`flex items-center gap-3 px-3 py-3.5 border-l-4 border-r border-b border-t transition-all ${
             tutorOpen
@@ -158,7 +159,7 @@ export default function App() {
           <span className="text-base">🧠</span>
           <span className="pixel text-[7px] tracking-wider">AI TUTOR</span>
           <span className="ml-auto text-xs opacity-50">{tutorOpen ? "◀" : "▶"}</span>
-        </button>
+        </button>}
 
         {/* Shortcuts */}
         <button
@@ -179,7 +180,7 @@ export default function App() {
             <button onClick={() => setNavOpen(true)} className="text-violet-500/70 hover:text-violet-300 text-xl">☰</button>
             <LogoMark size={22} />
             <span className="pixel text-[9px] text-violet-400 glow-text">ED-AI</span>
-            <button
+            {!interviewWorkspace && <button
               onClick={() => setTutorOpen((o) => !o)}
               className={`ml-auto pixel text-[7px] px-3 py-1.5 border-2 transition-all ${
                 tutorOpen
@@ -189,10 +190,10 @@ export default function App() {
               style={{ borderRadius: 2 }}
             >
               {tutorOpen ? "HIDE" : "TUTOR"}
-            </button>
+            </button>}
           </div>
 
-          <main className="flex-1 overflow-y-auto p-7 lg:p-12">
+          <main className={`flex-1 overflow-y-auto ${interviewWorkspace ? "p-4 lg:p-6" : "p-7 lg:p-12"}`}>
             <div key={location.pathname} className="page-enter h-full">
               <Routes>
                 <Route path="/"          element={<LearnPage />}     />
@@ -206,7 +207,7 @@ export default function App() {
         </div>
 
         {/* Tutor sidebar */}
-        {tutorOpen && <TutorSidebar onClose={() => setTutorOpen(false)} />}
+        {tutorOpen && !interviewWorkspace && <TutorSidebar onClose={() => setTutorOpen(false)} />}
       </div>
 
       {/* Modals */}

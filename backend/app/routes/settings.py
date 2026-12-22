@@ -14,7 +14,7 @@ _NOTES_FILE     = settings.data_dir / "notes.json"
 def get_status():
     """Return basic platform status info."""
     return {
-        "api_model":          "gemini-2.0-flash",
+        "api_model":          settings.gemini_model,
         "rag_enabled":        (settings.chroma_dir / "chroma.sqlite3").exists(),
         "content_courses":    len(list((settings.content_dir / "courses").glob("*/meta.json")))
                               if (settings.content_dir / "courses").exists() else 0,
