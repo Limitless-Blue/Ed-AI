@@ -21,9 +21,13 @@ from google import genai
 from google.genai import types
 
 from app.config import settings
+from app.services.ai_errors import ai_error_code
 from app.services.rag import retrieve_chunks
 
-_client   = genai.Client(api_key=settings.google_api_key)
+_client   = genai.Client(
+    api_key=settings.google_api_key,
+    http_options=types.HttpOptions(timeout=30000, retry_options=types.HttpRetryOptions(attempts=1)),
+)
 _executor = ThreadPoolExecutor(max_workers=4)
 
 PROGRESS_FILE: Path = settings.data_dir / "progress.json"
@@ -134,7 +138,7 @@ async def stream_tutor_response(
     def _run_sync() -> None:
         try:
             response = _client.models.generate_content_stream(
-                model="gemini-2.0-flash",
+                model=settings.gemini_model,
                 contents=message,
                 config=types.GenerateContentConfig(system_instruction=system),
             )
@@ -142,11 +146,7 @@ async def stream_tutor_response(
                 if chunk.text:
                     loop.call_soon_threadsafe(queue.put_nowait, chunk.text)
         except Exception as exc:
-            msg = str(exc)
-            if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
-                loop.call_soon_threadsafe(queue.put_nowait, "\x00RATE_LIMIT")
-            else:
-                loop.call_soon_threadsafe(queue.put_nowait, f"\x00ERROR:{msg[:200]}")
+            loop.call_soon_threadsafe(queue.put_nowait, "\x00ERROR:" + ai_error_code(exc))
         finally:
             loop.call_soon_threadsafe(queue.put_nowait, None)
 
